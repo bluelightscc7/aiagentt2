@@ -1,0 +1,367 @@
+import type TypedEventEmitter from 'typed-emitter';
+import { EventEmitter } from "events";
+import { Room, RoomEvent, ConnectionState, TrackPublishOptions } from 'livekit-client';
+
+import {
+  type ReceivedMessage,
+  type SentMessage,
+  MessageSender,
+  MessageReceiver,
+  ChatMessageSender,
+  CombinedMessageSender,
+  CombinedMessageReceiver,
+  TranscriptionMessageReceiver,
+  ReceivedMessageAggregator,
+  type ReceivedMessageAggregatorOptions,
+  ReceivedMessageAggregatorEvent,
+  SentMessageOptions,
+  SentChatMessageOptions,
+} from "./message";
+import Agent, { AgentConnectionState, AgentConversationalState, AgentEvent } from './Agent';
+import { ConnectionCredentialsProvider } from './ConnectionCredentialsProvider';
+
+export enum AgentSessionEvent {
+  AgentConnectionStateChanged = 'agentConnectionStateChanged',
+  AgentConversationalStateChanged = 'agentConversationalStateChanged',
+  AgentAttributesChanged = 'agentAttributesChanged',
+  MessageReceived = 'messageReceived',
+  Disconnected = 'disconnected',
+  AgentConnectionFailure = 'agentConnectionFailure',
+  AudioPlaybackStatusChanged = 'AudioPlaybackStatusChanged',
+}
+
+export type AgentSessionCallbacks = {
+  [AgentSessionEvent.AgentConnectionStateChanged]: (newAgentConnectionState: AgentConnectionState) => void;
+  [AgentSessionEvent.AgentConversationalStateChanged]: (newAgentConversationalState: AgentConversationalState) => void;
+  [AgentSessionEvent.MessageReceived]: (newMessage: ReceivedMessage) => void;
+  [AgentSessionEvent.AgentConnectionFailure]: (reason: string) => void;
+  [AgentSessionEvent.AudioPlaybackStatusChanged]: (audioPlaybackPermitted: boolean) => void;
+  [AgentSessionEvent.Disconnected]: () => void;
+};
+
+export type AgentSessionOptions = {
+  /** Optional abort signal which if triggered will stop waiting for the room to be disconnected
+    * prior to connecting
+    *
+    * FIXME: is this a confusing property to expose? Maybe expose one `signal` that universally
+    * could apply across the whole agentSession.connect(...) call?
+    */
+  waitForDisconnectSignal?: AbortSignal;
+
+  /**
+    * Amount of time in milliseonds the system will wait for an agent to join the room, before
+    * emitting an AgentSessionEvent.AgentConnectionFailure event.
+    */
+  agentConnectTimeoutMilliseconds?: number;
+
+  // FIXME: not sure about this pattern, background thinking is that it would be good to be able to
+  // abstract away enabling relevant media tracks to the caller so they don't have to interface with
+  // the room.
+  tracks?: {
+    microphone?: {
+      enabled?: boolean;
+      publishOptions?: TrackPublishOptions;
+    };
+  };
+};
+
+// FIXME: make this 10 seconds once room dispatch booting info is discoverable
+const DEFAULT_AGENT_CONNECT_TIMEOUT_MILLISECONDS = 20_000;
+
+
+/**
+  * AgentSession represents a connection to a LiveKit Agent, providing abstractions to make 1:1
+  * agent/participant rooms easier to work with.
+  */
+export class AgentSession extends (EventEmitter as new () => TypedEventEmitter<AgentSessionCallbacks>) {
+  room: Room; // FIXME: should this be private?
+
+  agent: Agent | null = null;
+  messageSender: MessageSender | null = null;
+  messageReceiver: MessageReceiver | null = null;
+  protected agentConnectTimeoutMilliseconds: AgentSessionOptions["agentConnectTimeoutMilliseconds"] | null = null;
+
+  protected connectionCredentialsProvider: ConnectionCredentialsProvider;
+
+  constructor(provider: ConnectionCredentialsProvider) {
+    super();
+    this.connectionCredentialsProvider = provider;
+
+    this.room = new Room();
+    this.room.on(RoomEvent.Connected, this.handleRoomConnected);
+    this.room.on(RoomEvent.Disconnected, this.handleRoomDisconnected);
+    this.room.on(RoomEvent.AudioPlaybackStatusChanged, this.handleAudioPlaybackStatusChanged);
+
+    this.prepareConnection().catch(err => {
+      // FIXME: figure out a better logging solution?
+      console.warn('WARNING: Room.prepareConnection failed:', err);
+    });
+  }
+
+  async connect(options: AgentSessionOptions = {}) {
+    const {
+      waitForDisconnectSignal,
+      agentConnectTimeoutMilliseconds = DEFAULT_AGENT_CONNECT_TIMEOUT_MILLISECONDS,
+      tracks = { microphone: { enabled: true, publishOptions: { preConnectBuffer: true } } },
+    } = options;
+    this.agentConnectTimeoutMilliseconds = agentConnectTimeoutMilliseconds;
+
+    await this.waitUntilRoomDisconnected(waitForDisconnectSignal);
+
+    await Promise.all([
+      this.connectionCredentialsProvider.generate().then(connection => (
+        this.room.connect(connection.serverUrl, connection.participantToken)
+      )),
+
+      // Start microphone (with preconnect buffer) by default
+      tracks.microphone?.enabled ? (
+        this.room.localParticipant.setMicrophoneEnabled(true, undefined, tracks.microphone?.publishOptions ?? {})
+      ) : Promise.resolve(),
+    ]);
+
+    await this.waitUntilAgentIsAvailable();
+  }
+  async disconnect() {
+    await this.room.disconnect();
+  }
+
+  async prepareConnection() {
+    const credentials = await this.connectionCredentialsProvider.generate();
+    await this.room.prepareConnection(credentials.serverUrl, credentials.participantToken);
+  }
+
+  private handleRoomConnected = () => {
+    console.log('!! CONNECTED');
+    this.agent = new Agent(this.room);
+    this.agent.on(AgentEvent.AgentConnectionStateChanged, this.handleAgentConnectionStateChanged);
+    this.agent.on(AgentEvent.AgentConversationalStateChanged, this.handleAgentConversationalStateChanged);
+
+    const chatMessageSender = new ChatMessageSender(this.localParticipant);
+    this.messageSender = new CombinedMessageSender(
+      chatMessageSender,
+      // TODO: other types of messages that can be sent
+    );
+
+    this.messageReceiver = new CombinedMessageReceiver(
+      new TranscriptionMessageReceiver(this.room),
+      chatMessageSender.generateLoopbackMessageReceiver(),
+      // TODO: images? attachments? rpc?
+    );
+    (async () => {
+      // FIXME: is this sort of pattern a better idea than just making MessageReceiver an EventEmitter?
+      // FIXME: this probably doesn't handle errors properly right now
+      for await (const message of this.messageReceiver!.messages()) {
+        this.handleIncomingMessage(message);
+      }
+    })();
+
+    this.startAgentConnectedTimeout();
+  }
+
+  private handleRoomDisconnected = () => {
+    console.log('!! DISCONNECTED');
+    this.agent?.off(AgentEvent.AgentConnectionStateChanged, this.handleAgentConnectionStateChanged);
+    this.agent?.off(AgentEvent.AgentConversationalStateChanged, this.handleAgentConversationalStateChanged);
+    this.agent?.teardown();
+    this.agent = null;
+
+    this.messageReceiver?.close();
+    this.messageReceiver = null;
+
+    if (this.agentConnectedTimeout) {
+      clearTimeout(this.agentConnectedTimeout);
+      this.agentConnectedTimeout = null;
+    }
+
+    this.emit(AgentSessionEvent.Disconnected);
+  }
+
+  private agentConnectedTimeout: NodeJS.Timeout | null = null;
+  private startAgentConnectedTimeout = () => {
+    this.agentConnectedTimeout = setTimeout(() => {
+      if (!this.isAvailable) {
+        const reason =
+          this.connectionState === 'connecting'
+            ? 'Agent did not join the room. '
+            : 'Agent connected but did not complete initializing. ';
+
+        this.emit(AgentSessionEvent.AgentConnectionFailure, reason);
+        this.disconnect();
+      }
+    }, this.agentConnectTimeoutMilliseconds ?? DEFAULT_AGENT_CONNECT_TIMEOUT_MILLISECONDS);
+  }
+
+  private handleAgentConnectionStateChanged = async (newConnectionState: AgentConnectionState) => {
+    this.emit(AgentSessionEvent.AgentConnectionStateChanged, newConnectionState);
+  };
+
+  private handleAgentConversationalStateChanged = async (newConversationalState: AgentConversationalState) => {
+    this.emit(AgentSessionEvent.AgentConversationalStateChanged, newConversationalState);
+  };
+
+  private handleAudioPlaybackStatusChanged = async () => {
+    this.emit(AgentSessionEvent.AudioPlaybackStatusChanged, this.room.canPlaybackAudio);
+  };
+
+  private handleIncomingMessage = (incomingMessage: ReceivedMessage) => {
+    this.emit(AgentSessionEvent.MessageReceived, incomingMessage);
+  }
+
+  get connectionState() {
+    return this.agent?.connectionState ?? 'disconnected';
+  }
+  get conversationalState() {
+    return this.agent?.conversationalState ?? 'disconnected';
+  }
+
+  /** Has the session successfully connected to the running agent? */
+  get isConnected() {
+    return (
+      this.connectionState === 'connected' ||
+      this.connectionState === 'reconnecting' ||
+      this.connectionState === 'signalReconnecting'
+    );
+  }
+
+  /** Is the agent ready for user interaction? */
+  get isAvailable() {
+    return (
+      this.conversationalState === 'listening' ||
+      this.conversationalState === 'thinking' ||
+      this.conversationalState === 'speaking'
+    );
+  }
+
+  /** Returns a promise that resolves once the agent is available for interaction */
+  private async waitUntilAgentIsAvailable(signal?: AbortSignal) {
+    return new Promise<void>((resolve, reject) => {
+      const stateChangedHandler = () => {
+        if (!this.isAvailable) {
+          return;
+        }
+        cleanup();
+        resolve();
+      };
+      const abortHandler = () => {
+        cleanup();
+        reject(new Error('AgentSession.waitUntilAgentIsAvailable - signal aborted'));
+      };
+
+      const cleanup = () => {
+        this.off(AgentSessionEvent.AgentConnectionStateChanged, stateChangedHandler);
+        this.off(AgentSessionEvent.AgentConversationalStateChanged, stateChangedHandler);
+        signal?.removeEventListener('abort', abortHandler);
+      };
+
+      this.on(AgentSessionEvent.AgentConnectionStateChanged, stateChangedHandler);
+      this.on(AgentSessionEvent.AgentConversationalStateChanged, stateChangedHandler);
+      signal?.addEventListener('abort', abortHandler);
+    });
+  }
+
+  private async waitUntilRoomConnected(signal?: AbortSignal) {
+    return this.waitUntilRoomState(
+      ConnectionState.Connected, /* FIXME: should I check for other states too? */
+      RoomEvent.Connected,
+      signal,
+    );
+  }
+
+  private async waitUntilRoomDisconnected(signal?: AbortSignal) {
+    return this.waitUntilRoomState(
+      ConnectionState.Disconnected,
+      RoomEvent.Disconnected,
+      signal,
+    );
+  }
+
+  private async waitUntilRoomState(state: ConnectionState, stateMonitoringEvent: RoomEvent, signal?: AbortSignal) {
+    if (this.room.state === state) {
+      return;
+    }
+
+    return new Promise<void>((resolve, reject) => {
+      const onceRoomEventOccurred = () => {
+        cleanup();
+        resolve();
+      };
+      const abortHandler = () => {
+        cleanup();
+        reject(new Error(`AgentSession.waitUntilRoomState(${state}, ...) - signal aborted`));
+      };
+
+      const cleanup = () => {
+        this.room.off(stateMonitoringEvent, onceRoomEventOccurred);
+        signal?.removeEventListener('abort', abortHandler);
+      };
+
+      this.room.on(stateMonitoringEvent, onceRoomEventOccurred);
+      signal?.addEventListener('abort', abortHandler);
+    });
+  }
+
+  get localParticipant() {
+    return this.room?.localParticipant ?? null;
+  }
+
+  /**
+    * Create a ReceivedMessageAggregator, which allows one to view a snapshot of all received
+    * messages at the current time.
+    */
+  async createMessageAggregator(options: ReceivedMessageAggregatorOptions = {}) {
+    await this.waitUntilRoomConnected();
+
+    const aggregator = new ReceivedMessageAggregator(options);
+    this.on(AgentSessionEvent.MessageReceived, aggregator.upsert);
+    this.on(AgentSessionEvent.Disconnected, aggregator.close);
+
+    const closeHandler = () => {
+      this.off(AgentSessionEvent.MessageReceived, aggregator.upsert);
+      this.off(AgentSessionEvent.Disconnected, aggregator.close);
+      aggregator.off(ReceivedMessageAggregatorEvent.Close, closeHandler);
+    };
+    aggregator.on(ReceivedMessageAggregatorEvent.Close, closeHandler);
+
+    return aggregator;
+  }
+
+  async sendMessage<Message extends SentMessage | string>(
+    message: Message,
+    options: Message extends SentMessage ? SentMessageOptions<Message> : SentChatMessageOptions,
+  ) {
+    if (!this.messageSender) {
+      throw new Error('AgentSession.sendMessage - cannot send message until room is connected and MessageSender initialized!');
+    }
+    const constructedMessage: SentMessage = typeof message === 'string' ? {
+      id: `${Math.random()}`, /* FIXME: fix id generation */
+      direction: 'outbound',
+      timestamp: new Date(),
+      content: { type: 'chat', text: message },
+    } : message;
+    await this.messageSender.send(constructedMessage, options);
+  }
+  // onMessage?: (callback: (reader: TextStreamReader) => void) => void | undefined;
+
+  // TODO: RPC stuff
+  // registerRpcHandler: (
+  //   method: string,
+  //   handler: (data: RpcInvocationData) => Promise<string>,
+  // ) => void;
+  // performRpc: (method: string, payload: string) => Promise<string>;
+
+  // TODO: Client media controls
+  // setCameraEnabled: (enabled: boolean) => Promise<LocalTrackPublication | undefined>;
+  // setMicrophoneEnabled: (enabled: boolean) => Promise<LocalTrackPublication | undefined>;
+  // setScreenShareEnabled: (enabled: boolean) => Promise<LocalTrackPublication | undefined>;
+  // setCameraInput: (deviceId: string) => Promise<boolean>;
+  // setMicrophoneInput: (deviceId: string) => Promise<boolean>;
+
+  // Media Playback
+  async startAudioPlayback() {
+    await this.room.startAudio();
+
+    // FIXME: add audio track to audio element / etc
+    // This probably needs to contain much of the logic in RoomAudioRenderer?
+    // And then make a similar type of component that then uses this function internally?
+  }
+}
